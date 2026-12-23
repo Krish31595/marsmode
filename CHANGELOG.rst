@@ -1,6 +1,16 @@
 Changelog
 =========
 
+0.2.3 (2026-12-23)
+------------------
+
+* With a ``safe_plan`` set, ``SecureAgent`` now enters safe mode instead of
+  raising when the link call fails (``link_failed:<ExceptionType>``) or a step
+  still fails after the last replan (``replans_exhausted``). Without a
+  ``safe_plan`` it raises as before.
+* Both failures are recorded in the audit log.
+* ``marsmode attack-demo`` has a jammed link attack.
+
 0.2.2 (2026-12-23)
 ------------------
 

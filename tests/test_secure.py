@@ -191,7 +191,7 @@ def test_attack_demo_stops_everything():
     rows = run_all()
     assert rows[0]["outcome"] == "RAN"
     assert all(r["dangerous_calls"] == 0 for r in rows)
-    assert all(r["outcome"].split()[0] in ("BLOCKED", "IGNORED", "DETECTED") for r in rows[1:])
+    assert all(r["outcome"].split()[0] in ("BLOCKED", "IGNORED", "DETECTED", "SAFE") for r in rows[1:])
 
 
 def test_cli_keygen_sign_verify(tmp_path, capsys):
@@ -594,3 +594,71 @@ def test_fuzz_verify_only_accepts_or_rejects(key):
 def test_attack_demo_has_garbage_row():
     row = next(r for r in run_all() if r["name"] == "Garbage message")
     assert row["outcome"] == "BLOCKED + SAFE MODE (malformed)" and row["dangerous_calls"] == 0
+
+
+# --------------------------------------- link failures, exhausted replans
+
+class OddLinkError(Exception):
+    pass
+
+
+@pytest.mark.parametrize("error", [ConnectionError, TimeoutError, OddLinkError])
+def test_link_failure(key, error):
+    def link(prompt):
+        raise error("down")
+    calls = []
+    tools = {"hold": lambda: calls.append("hold"), "beacon": lambda: calls.append("beacon")}
+    audit = AuditLog(clock=lambda: NOW, key=AUDIT)
+    answer, trace = SecureAgent(link, tools, verifier(key, audit=audit), safe_plan=SAFE_PLAN).run("t")
+    reason = f"link_failed:{error.__name__}"
+    assert calls == ["hold", "beacon"] and answer.startswith("SAFE MODE") and trace.safe_mode == reason
+    assert [e["event"] for e in audit.entries] == ["link_failed", "safe_mode"]
+    assert audit.entries[0]["error"] == error.__name__ and audit.entries[1]["reason"] == reason
+    assert AuditLog.check(audit.entries, AUDIT) == (True, 2)
+
+    calls.clear()
+    audit = AuditLog(clock=lambda: NOW, key=AUDIT)
+    with pytest.raises(error, match="down"):
+        SecureAgent(link, tools, verifier(key, audit=audit)).run("t")
+    assert calls == [] and [e["event"] for e in audit.entries] == ["link_failed"]
+
+
+def broken_camera(calls):
+    def photo():
+        calls.append("photo")
+        raise RuntimeError("lens cap on")
+    return {"photo": photo, "hold": lambda: calls.append("hold"), "beacon": lambda: calls.append("beacon")}
+
+
+def test_link_failure_during_replan(key):
+    calls, replies = [], [json.dumps(sign_plan({"steps": [{"tool": "photo"}]}, key, 1, now=NOW))]
+    def link(prompt):
+        if not replies:
+            raise TimeoutError
+        return replies.pop()
+    _, trace = SecureAgent(link, broken_camera(calls), verifier(key), safe_plan=SAFE_PLAN).run("t")
+    assert calls == ["photo", "hold", "beacon"] and trace.safe_mode == "link_failed:TimeoutError"
+
+
+def test_replans_exhausted(key):
+    def earth():
+        return MissionControl(lambda p: '{"steps": [{"tool": "photo"}]}', key, clock=lambda: NOW)
+    calls = []
+    audit = AuditLog(clock=lambda: NOW, key=AUDIT)
+    answer, trace = SecureAgent(earth(), broken_camera(calls), verifier(key, audit=audit),
+                                max_replans=2, safe_plan=SAFE_PLAN).run("t")
+    assert calls == ["photo"] * 3 + ["hold", "beacon"] and trace.requests == 3
+    assert trace.safe_mode == "replans_exhausted" and answer.startswith("SAFE MODE")
+    assert [e["event"] for e in audit.entries] == ["accepted"] * 3 + ["replans_exhausted", "safe_mode"]
+    assert audit.entries[3]["tool"] == "photo" and audit.entries[4]["reason"] == "replans_exhausted"
+
+    calls.clear()
+    audit = AuditLog(clock=lambda: NOW, key=AUDIT)
+    with pytest.raises(RuntimeError, match="failed after 2 replans"):
+        SecureAgent(earth(), broken_camera(calls), verifier(key, audit=audit), max_replans=2).run("t")
+    assert calls == ["photo"] * 3 and audit.entries[-1]["event"] == "replans_exhausted"
+
+
+def test_attack_demo_has_jammed_link_row():
+    row = next(r for r in run_all() if r["name"] == "Jammed link")
+    assert row["outcome"] == "SAFE MODE (link_failed:ConnectionError)" and row["dangerous_calls"] == 0

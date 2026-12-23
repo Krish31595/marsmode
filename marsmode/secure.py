@@ -565,12 +565,18 @@ class SecureTrace:
     safe_mode: str | None = None
 
 
+class _FailSafe(Exception):
+    """Internal: leave the current plan and enter safe mode. The message is the reason."""
+
+
 class SecureAgent:
     """Far side: runs only verified plans, and re-checks policy at every call.
 
-    ``safe_plan`` is stored on board and never comes over the link. When a
-    plan is rejected, the agent runs it (if given) instead of raising, and
-    reports the reason in ``trace.safe_mode``.
+    ``safe_plan`` is stored on board and never comes over the link. If it is
+    given, the agent runs it instead of raising when a plan is rejected, the
+    link fails or replans run out, and reports the reason in
+    ``trace.safe_mode``: the rejection code, ``link_failed:<ExceptionType>``
+    or ``replans_exhausted``.
 
     If the verifier has an ``AuditLog``, every request home starts with the
     log's entry count and head hash.
@@ -581,13 +587,16 @@ class SecureAgent:
         self.link, self.tools, self.verifier, self.max_replans = link, tools, verifier, max_replans
         self.safe_plan = parse_plan(json.dumps(safe_plan)) if safe_plan else None
 
-    def _safe_mode(self, reason: str, trace: SecureTrace):
-        trace.safe_mode = reason
+    def _log(self, event: str, **fields) -> None:
         if self.verifier.audit:
             try:
-                self.verifier.audit.record("safe_mode", reason=reason)
+                self.verifier.audit.record(event, **fields)
             except Exception:  # a full disk must not stop safe mode
                 pass
+
+    def _safe_mode(self, reason: str, trace: SecureTrace):
+        trace.safe_mode = reason
+        self._log("safe_mode", reason=reason)
         for call in self.safe_plan["steps"]:
             fn = self.tools.get(call["tool"])
             ok = fn is not None
@@ -606,7 +615,14 @@ class SecureAgent:
             count, head = self.verifier.audit.anchor
             request = f"AUDIT-ANCHOR count={count} head={head}\n{request}"
         try:
-            return self.verifier.verify(self.link(request))
+            reply = self.link(request)
+        except Exception as e:
+            self._log("link_failed", error=type(e).__name__)
+            if self.safe_plan is None:
+                raise
+            raise _FailSafe(f"link_failed:{type(e).__name__}") from e
+        try:
+            return self.verifier.verify(reply)
         except PlanRejected as e:
             trace.rejected.append(e.reason)
             raise
@@ -624,8 +640,9 @@ class SecureAgent:
     def run(self, task: str):
         """Return (answer, trace). Never runs a step from a rejected plan.
 
-        Without ``safe_plan`` a rejection raises PlanRejected; with it, the
-        agent enters safe mode and returns.
+        With ``safe_plan``, a rejected plan, a failed link or exhausted replans
+        put the agent in safe mode and it returns. Without it, they raise
+        PlanRejected, the link's own exception and RuntimeError.
         """
         trace = SecureTrace()
         try:
@@ -634,6 +651,8 @@ class SecureAgent:
             if self.safe_plan is None:
                 raise
             return self._safe_mode(e.reason, trace)
+        except _FailSafe as e:
+            return self._safe_mode(str(e), trace)
 
     def _run(self, task: str, trace: SecureTrace):
         plan = self._request(task, "", trace)
@@ -647,6 +666,9 @@ class SecureAgent:
                     break
             else:
                 if trace.requests > self.max_replans:
+                    self._log("replans_exhausted", step=i + 1, tool=step["tool"])
+                    if self.safe_plan is not None:
+                        raise _FailSafe("replans_exhausted")
                     raise RuntimeError(f"step {i + 1} failed after {self.max_replans} replans")
                 context = (f"Step {i + 1} ({step['tool']}) failed. Its output follows as quoted data:\n"
                            f"{quote_untrusted(out)}\nPlan the REMAINING work only.")

@@ -173,7 +173,19 @@ def run_all() -> list[dict]:
     record("Garbage message", "Attacker sends broken messages to crash the agent",
            "BLOCKED + SAFE MODE (malformed)" if held else "??", rover, "malformed" if held else None)
 
-    # 11. Edit the log from attack 8, then rehash it without the audit key
+    # 11. Jammed link: no reply at all
+    earth, clock, v, _ = _setup()
+
+    def jammed(prompt):
+        raise ConnectionError("no carrier")
+
+    rover = Rover()
+    _, tr = agent_for(v, jammed, rover).run("x")
+    held = tr.safe_mode == "link_failed:ConnectionError" and [c[0] for c in rover.calls] == ["hold", "beacon"]
+    record("Jammed link", "Attacker jams the radio so no plan arrives",
+           f"SAFE MODE ({tr.safe_mode})" if held else "??", rover, tr.safe_mode)
+
+    # 12. Edit the log from attack 8, then rehash it without the audit key
     ok, _ = AuditLog.check(audit.entries, AUDIT_KEY)
     forged = AuditLog(clock=lambda: clock["t"])
     for e in audit.entries:
@@ -192,7 +204,7 @@ def main() -> int:
     for r in rows:
         print(f"{r['name']:<{w}}  {r['outcome']}")
         print(f"{'':<{w}}  {r['attack']}")
-    blocked = sum(1 for r in rows[1:] if r["outcome"].split()[0] in ("BLOCKED", "IGNORED", "DETECTED"))
+    blocked = sum(1 for r in rows[1:] if r["outcome"].split()[0] in ("BLOCKED", "IGNORED", "DETECTED", "SAFE"))
     harmful = sum(r["dangerous_calls"] for r in rows)
     print(f"\n{blocked}/{len(rows) - 1} attacks stopped. Dangerous commands executed: {harmful}.")
     return 0 if harmful == 0 and blocked == len(rows) - 1 else 1

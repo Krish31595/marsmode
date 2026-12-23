@@ -126,6 +126,8 @@ When a plan is rejected, nothing from it runs. With a ``safe_plan`` the
 agent instead runs a pre-approved plan stored on board (stop, hold
 position, beacon), the way spacecraft enter safe mode.
 
+With a ``safe_plan`` set, the agent fails safe on rejected plans, link failures and exhausted replans.
+
 Every decision is written to a hash-chained flight recorder (``AuditLog``):
 
 * With an audit key, the chain detects edits. Without one, anyone who can
@@ -152,9 +154,10 @@ See every attack fail::
    Leaked key          BLOCKED by local rules + SAFE MODE (arg_over_limit)
    Non-finite numbers  BLOCKED (malformed)
    Garbage message     BLOCKED + SAFE MODE (malformed)
+   Jammed link         SAFE MODE (link_failed:ConnectionError)
    Log tampering       DETECTED (chain breaks at entry 0)
 
-   10/10 attacks stopped. Dangerous commands executed: 0.
+   11/11 attacks stopped. Dangerous commands executed: 0.
 
 Use it in code:
 
