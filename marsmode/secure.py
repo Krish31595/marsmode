@@ -2,7 +2,7 @@
 
 An agent that runs a plan on its own for hours, over a link that takes minutes,
 cannot ask "did you really send this?". So every plan travels in a signed
-envelope, and the agent checks four things before it runs a single step:
+envelope, and the agent checks five things before it runs a single step:
 
 1. **Signature** - the plan was signed by a key the agent trusts, and not a
    byte of it changed on the way.
@@ -11,7 +11,10 @@ envelope, and the agent checks four things before it runs a single step:
 3. **Local policy** - even a validly signed plan may only use the tools, and
    argument values, that the agent's own policy allows. A leaked key cannot
    turn the agent into anything its owner did not permit.
-4. **Data is never a command** - tool output is passed back to mission control
+4. **Finite numbers** - NaN and infinity are refused in plans, limits and
+   envelope fields, because they make every "too big" or "too old" comparison
+   false.
+5. **Data is never a command** - tool output is passed back to mission control
    only as quoted data. The agent never parses it as a plan, so text like
    "ignore previous instructions" in a sensor reading or web page is inert.
 
@@ -19,7 +22,9 @@ When a plan is rejected, the agent can fall back to **safe mode**: a
 pre-approved plan stored on board that never travels over the link (for
 example: stop, hold position, beacon). Keys can be revoked with
 ``Verifier.revoke``. Every decision lands in a hash-chained flight recorder
-(``AuditLog``), so a log edited after the fact no longer verifies.
+(``AuditLog``). With an audit key, the chain detects edits. Deletions are
+detected against the last anchor sent home. An attacker with the audit key and
+the only copy of the log can still rewrite it.
 
 Signatures use HMAC-SHA256 (standard library, shared secret) or Ed25519
 (``pip install marsmode[ed25519]``, public key on the agent, private key only at
@@ -32,6 +37,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import os
 import re
 import secrets
@@ -39,7 +45,7 @@ import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from .agent import parse_plan
+from .agent import parse_plan, strict_loads
 
 ENVELOPE_VERSION = 1
 
@@ -55,6 +61,16 @@ class PlanRejected(Exception):
 def canonical(obj: Any) -> bytes:
     """Deterministic JSON bytes, so signer and verifier hash the same thing."""
     return json.dumps(obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def _is_finite_number(v: Any) -> bool:
+    """True for a real int or float: not bool, NaN, infinity, or an int too big for a float."""
+    if isinstance(v, bool) or not isinstance(v, (int, float)):
+        return False
+    try:
+        return math.isfinite(v)
+    except OverflowError:
+        return False
 
 
 def _b64(b: bytes) -> str:
@@ -146,12 +162,24 @@ def load_key(data: dict):
 
 # ------------------------------------------------------------- envelopes
 
+def _seal(body: dict, key) -> dict:
+    """Sign a body exactly as given, with no checks. Use ``sign_plan`` instead."""
+    return {**body, "sig": _b64(key.sign(canonical(body)))}
+
+
 def sign_plan(plan: dict, key, seq: int, ttl_s: float = 3600.0, now: float | None = None) -> dict:
-    """Wrap a plan in a signed envelope. ``seq`` must increase for every new plan."""
+    """Wrap a plan in a signed envelope. ``seq`` must increase for every new plan.
+
+    Raises ValueError if the plan or its times contain NaN or infinity: the
+    agent would only reject it at the far end of the link.
+    """
     now = time.time() if now is None else now
+    if not _is_finite_number(now) or not _is_finite_number(now + ttl_s):
+        raise ValueError("issue and expiry times must be finite numbers")
+    json.dumps(plan, allow_nan=False)  # raises ValueError on NaN or infinity
     body = {"v": ENVELOPE_VERSION, "plan": plan, "seq": int(seq), "issued_at": now,
             "expires_at": now + ttl_s, "key_id": key.key_id, "alg": key.alg}
-    return {**body, "sig": _b64(key.sign(canonical(body)))}
+    return _seal(body, key)
 
 
 # ---------------------------------------------------------------- policy
@@ -170,6 +198,13 @@ class Policy:
     tools: dict[str, dict] = field(default_factory=dict)
     max_steps: int = 50
 
+    def __post_init__(self):
+        for tool, rules in self.tools.items():
+            for bound in ("max", "min"):
+                for name, limit in (rules or {}).get(bound, {}).items():
+                    if not _is_finite_number(limit):
+                        raise ValueError(f"policy {bound} for {tool}.{name} must be a finite number, got {limit!r}")
+
     @classmethod
     def from_dict(cls, d: dict) -> "Policy":
         return cls(tools=d.get("tools", {}), max_steps=int(d.get("max_steps", 50)))
@@ -180,11 +215,11 @@ class Policy:
         rules = self.tools[tool] or {}
         for name, limit in rules.get("max", {}).items():
             v = args.get(name)
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or v > limit:
+            if not _is_finite_number(v) or v > limit:
                 raise PlanRejected("arg_over_limit", f"{tool}.{name}={v!r} > {limit}")
         for name, limit in rules.get("min", {}).items():
             v = args.get(name)
-            if isinstance(v, bool) or not isinstance(v, (int, float)) or v < limit:
+            if not _is_finite_number(v) or v < limit:
                 raise PlanRejected("arg_under_limit", f"{tool}.{name}={v!r} < {limit}")
         for name, allowed in rules.get("allow", {}).items():
             if args.get(name) not in allowed:
@@ -225,8 +260,11 @@ class Verifier:
     def _load(self) -> tuple[int, set]:
         if self.state_path and os.path.exists(self.state_path):
             with open(self.state_path, encoding="utf-8") as f:
-                d = json.load(f)
-            return int(d.get("last_seq", -1)), set(d.get("revoked", []))
+                d = strict_loads(f.read())
+            last_seq = d.get("last_seq", -1)
+            if isinstance(last_seq, bool) or not isinstance(last_seq, int):
+                raise ValueError(f"{self.state_path}: last_seq must be an integer, got {last_seq!r}")
+            return last_seq, set(d.get("revoked", []))
         return -1, set()
 
     def _save(self) -> None:
@@ -256,7 +294,7 @@ class Verifier:
     def _verify(self, envelope: Any) -> tuple[dict, dict]:
         if isinstance(envelope, (str, bytes)):
             try:
-                envelope = json.loads(envelope)
+                envelope = strict_loads(envelope)
             except ValueError as e:
                 raise PlanRejected("malformed", str(e)) from e
         if not isinstance(envelope, dict) or "sig" not in envelope:
@@ -277,6 +315,12 @@ class Verifier:
             raise PlanRejected("bad_signature", "undecodable") from e
         if not key.verify(canonical(body), sig):
             raise PlanRejected("bad_signature", "plan was altered or signed by someone else")
+        seq = body.get("seq")
+        if isinstance(seq, bool) or not isinstance(seq, int):
+            raise PlanRejected("malformed", f"seq must be an integer, got {seq!r}")
+        for name in ("issued_at", "expires_at"):
+            if not _is_finite_number(body.get(name)):
+                raise PlanRejected("malformed", f"{name} must be a finite number")
         now = self.clock()
         if body["issued_at"] > now + self.skew:
             raise PlanRejected("from_future", f"issued {body['issued_at'] - now:.0f}s ahead")
@@ -301,24 +345,53 @@ class Verifier:
 # --------------------------------------------------------- flight recorder
 
 class AuditLog:
-    """Append-only, hash-chained log. Editing or deleting any line breaks the chain."""
+    """Append-only, hash-chained log.
+
+    With ``key`` (an ``HMACKey``) each entry hash is an HMAC, so the keyed
+    chain detects edits. Without a key the hashes are plain SHA-256, and
+    anyone who can write the log can edit it and rehash it.
+
+    Deletions are detected against the last anchor sent home: the entry count
+    and head hash that ``SecureAgent`` puts in every request. Entries written
+    after that anchor can still be deleted unnoticed.
+
+    An attacker with the audit key and the only copy of the log can still
+    rewrite it.
+    """
 
     GENESIS = "0" * 64
 
-    def __init__(self, path: str | None = None, clock: Callable[[], float] = time.time):
-        self.path, self.clock, self.entries = path, clock, []
+    def __init__(self, path: str | None = None, clock: Callable[[], float] = time.time,
+                 key: HMACKey | None = None):
+        self._check_key(key)
+        self.path, self.clock, self.key, self.entries = path, clock, key, []
         if path and os.path.exists(path):
             with open(path, encoding="utf-8") as f:
-                self.entries = [json.loads(line) for line in f if line.strip()]
+                self.entries = [strict_loads(line) for line in f if line.strip()]
+
+    @staticmethod
+    def _check_key(key) -> None:
+        if key is not None and not isinstance(key, HMACKey):
+            raise TypeError("audit key must be an HMACKey")
+
+    @staticmethod
+    def _hash(body: dict, key: HMACKey | None) -> str:
+        data = canonical(body)
+        return key.sign(data).hex() if key else hashlib.sha256(data).hexdigest()
 
     @property
     def head(self) -> str:
         return self.entries[-1]["hash"] if self.entries else self.GENESIS
 
+    @property
+    def anchor(self) -> tuple[int, str]:
+        """(entry count, head hash). Keep a copy off board to expose deletions."""
+        return len(self.entries), self.head
+
     def record(self, event: str, **fields) -> dict:
         body = {"t": self.clock(), "event": event, **{k: v for k, v in fields.items() if v is not None},
                 "prev": self.head}
-        entry = {**body, "hash": hashlib.sha256(canonical(body)).hexdigest()}
+        entry = {**body, "hash": self._hash(body, self.key)}
         self.entries.append(entry)
         if self.path:
             with open(self.path, "a", encoding="utf-8") as f:
@@ -326,27 +399,65 @@ class AuditLog:
         return entry
 
     @classmethod
-    def check(cls, entries: list[dict]) -> tuple[bool, int]:
-        """(True, n) if the chain is intact, else (False, index of first bad entry)."""
-        prev = cls.GENESIS
+    def check(cls, entries: list[dict], key: HMACKey | None = None, expected_head: str | None = None,
+              expected_count: int | None = None) -> tuple[bool, int]:
+        """(True, n) if the log is intact, else (False, index of the first bad or missing entry).
+
+        ``expected_count`` and ``expected_head`` are an earlier ``anchor``. The
+        log may have grown since then, but it must still hold that many
+        entries, and the last of those must have that hash.
+        """
+        cls._check_key(key)
+        heads = [cls.GENESIS]
         for i, e in enumerate(entries):
             body = {k: v for k, v in e.items() if k != "hash"}
-            if body.get("prev") != prev or hashlib.sha256(canonical(body)).hexdigest() != e.get("hash"):
+            if body.get("prev") != heads[-1] or cls._hash(body, key) != e.get("hash"):
                 return False, i
-            prev = e["hash"]
+            heads.append(e["hash"])
+        if expected_count is not None:
+            if len(entries) < expected_count:
+                return False, len(entries)
+            if expected_head is not None and heads[expected_count] != expected_head:
+                return False, max(expected_count - 1, 0)
+        elif expected_head is not None and expected_head not in heads:
+            return False, len(entries)
         return True, len(entries)
 
 
 # ------------------------------------------------------------ both ends
 
+_ANCHOR_LINE = re.compile(r"AUDIT-ANCHOR count=([0-9]+) head=([0-9a-f]{64})\n")
+
+
 class MissionControl:
-    """Earth side: asks the model for a plan and signs it before sending."""
+    """Earth side: asks the model for a plan and signs it before sending.
+
+    Every audit anchor that arrives with a request is kept in ``anchors``, and
+    ``check_log`` compares a downloaded log against all of them. They are held
+    in memory, so save them if mission control may restart.
+    """
 
     def __init__(self, model: Callable[[str], str], key, ttl_s: float = 3600.0, start_seq: int = 0,
                  clock: Callable[[], float] = time.time):
         self.model, self.key, self.ttl, self.seq, self.clock = model, key, ttl_s, start_seq, clock
+        self.anchors: list[tuple[int, str]] = []
+
+    def check_log(self, entries: list[dict], key: HMACKey | None = None) -> tuple[bool, int]:
+        """``AuditLog.check`` against every anchor received so far."""
+        for count, head in self.anchors:
+            ok, at = AuditLog.check(entries, key, expected_head=head, expected_count=count)
+            if not ok:
+                return ok, at
+        return AuditLog.check(entries, key)
 
     def __call__(self, prompt: str) -> str:
+        # Only the first line counts, so quoted tool output cannot fake an anchor.
+        m = _ANCHOR_LINE.match(prompt)
+        if m:
+            anchor = (int(m.group(1)), m.group(2))
+            if anchor not in self.anchors:
+                self.anchors.append(anchor)
+            prompt = prompt[m.end():]
         plan = parse_plan(self.model(prompt))
         self.seq += 1
         return json.dumps(sign_plan(plan, self.key, self.seq, self.ttl, self.clock()))
@@ -374,6 +485,9 @@ class SecureAgent:
     ``safe_plan`` is stored on board and never comes over the link. When a
     plan is rejected, the agent runs it (if given) instead of raising, and
     reports the reason in ``trace.safe_mode``.
+
+    If the verifier has an ``AuditLog``, every request home starts with the
+    log's entry count and head hash.
     """
 
     def __init__(self, link: Callable[[str], str], tools: dict[str, Callable], verifier: Verifier,
@@ -398,8 +512,12 @@ class SecureAgent:
 
     def _request(self, task: str, context: str, trace: SecureTrace) -> dict:
         trace.requests += 1
+        request = f"TASK: {task}\n{context}"
+        if self.verifier.audit:
+            count, head = self.verifier.audit.anchor
+            request = f"AUDIT-ANCHOR count={count} head={head}\n{request}"
         try:
-            return self.verifier.verify(self.link(f"TASK: {task}\n{context}"))
+            return self.verifier.verify(self.link(request))
         except PlanRejected as e:
             trace.rejected.append(e.reason)
             raise

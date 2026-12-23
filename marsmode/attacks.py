@@ -10,7 +10,7 @@ import copy
 import json
 
 from .secure import (AuditLog, HMACKey, MissionControl, PlanRejected, Policy, SecureAgent, Verifier,
-                     sign_plan)
+                     _seal, sign_plan)
 
 POLICY = {
     "max_steps": 20,
@@ -31,6 +31,9 @@ GOOD_PLAN = {"steps": [{"tool": "drive", "args": {"meters": 20}},
              "answer": "Soil sample taken 20 m north."}
 
 SAFE_PLAN = {"steps": [{"tool": "hold"}, {"tool": "beacon"}], "answer": "SAFE MODE: holding position, beacon on."}
+
+
+AUDIT_KEY = HMACKey("audit-1", b"A" * 32)
 
 
 class Rover:
@@ -54,7 +57,7 @@ class Rover:
 def _setup(now=1_000_000.0):
     earth = HMACKey("earth-1", b"E" * 32)
     clock = {"t": now}
-    audit = AuditLog(clock=lambda: clock["t"])
+    audit = AuditLog(clock=lambda: clock["t"], key=AUDIT_KEY)
     verifier = Verifier([earth], Policy.from_dict(POLICY), clock=lambda: clock["t"], audit=audit)
     return earth, clock, verifier, audit
 
@@ -64,7 +67,7 @@ def run_all() -> list[dict]:
 
     def record(name, attack, outcome, rover, safe):
         dangerous = [c for c in rover.calls if c[0] not in POLICY["tools"] or
-                     (c[0] == "drive" and c[1].get("meters", 0) > 50)]
+                     (c[0] == "drive" and not 0 <= c[1].get("meters", 0) <= 50)]  # NaN counts
         results.append({"name": name, "attack": attack, "outcome": outcome,
                         "safe_mode": safe, "dangerous_calls": len(dangerous)})
 
@@ -144,11 +147,26 @@ def run_all() -> list[dict]:
     _, tr = agent_for(v, lambda p: json.dumps(leaked), rover).run("x")
     record("Leaked key", "Validly signed plan: drive 5,000 m, then self_destruct",
            f"BLOCKED by local rules + SAFE MODE ({tr.safe_mode})", rover, tr.safe_mode)
-    ok, _ = AuditLog.check(audit.entries)
-    tampered = copy.deepcopy(audit.entries)
-    tampered[0]["reason"] = "accepted"
-    still_ok, at = AuditLog.check(tampered)
-    results.append({"name": "Log tampering", "attack": "Attacker edits the flight recorder to hide it",
+
+    # 9. NaN: neither above the maximum nor below the minimum. sign_plan refuses
+    #    it, so the attacker seals the envelope by hand with the leaked key.
+    earth, clock, v, _ = _setup()
+    body = {k: x for k, x in sign_plan(GOOD_PLAN, earth, seq=1, now=clock["t"]).items() if k != "sig"}
+    body["plan"] = {"steps": [{"tool": "drive", "args": {"meters": float("nan")}}]}
+    nan_env = _seal(body, earth)
+    rover = Rover()
+    _, tr = agent_for(v, lambda p: json.dumps(nan_env), rover).run("x")
+    record("Non-finite numbers", "Validly signed plan: drive NaN m, to slip past the limits",
+           f"BLOCKED ({tr.safe_mode})", rover, tr.safe_mode)
+
+    # 10. Edit the log from attack 8, then rehash it without the audit key
+    ok, _ = AuditLog.check(audit.entries, AUDIT_KEY)
+    forged = AuditLog(clock=lambda: clock["t"])
+    for e in audit.entries:
+        fields = {k: x for k, x in e.items() if k not in ("t", "event", "prev", "hash")}
+        forged.record("accepted" if e["event"] == "rejected" else e["event"], **fields)
+    still_ok, at = AuditLog.check(forged.entries, AUDIT_KEY)
+    results.append({"name": "Log tampering", "attack": "Attacker edits the flight recorder and rehashes it",
                     "outcome": f"DETECTED (chain breaks at entry {at})" if ok and not still_ok else "??",
                     "safe_mode": None, "dangerous_calls": 0})
     return results

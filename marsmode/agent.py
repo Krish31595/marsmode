@@ -9,6 +9,7 @@ N round trips into one or two.
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from dataclasses import dataclass, field
@@ -29,13 +30,29 @@ class PlanError(ValueError):
     pass
 
 
+def _reject_constant(name: str):
+    raise ValueError(f"non-finite number in JSON: {name}")
+
+
+def _finite_float(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):  # e.g. 1e999, which overflows to infinity
+        raise ValueError(f"non-finite number in JSON: {text}")
+    return value
+
+
+def strict_loads(text: str | bytes) -> Any:
+    """``json.loads`` that raises ValueError on NaN, Infinity and overflowing floats."""
+    return json.loads(text, parse_constant=_reject_constant, parse_float=_finite_float)
+
+
 def parse_plan(text: str) -> dict:
     m = re.search(r"\{.*\}", text, re.S)
     if not m:
         raise PlanError("model reply contained no JSON object")
     try:
-        plan = json.loads(m.group(0))
-    except json.JSONDecodeError as e:
+        plan = strict_loads(m.group(0))
+    except ValueError as e:
         raise PlanError(f"bad JSON from model: {e}") from e
     if not isinstance(plan.get("steps"), list):
         raise PlanError("plan has no 'steps' list")

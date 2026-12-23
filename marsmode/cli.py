@@ -6,6 +6,7 @@ import argparse
 import json
 
 from . import __version__
+from .agent import strict_loads
 from .links import fmt_duration, profiles
 from .sim import Task, bench
 
@@ -66,8 +67,15 @@ def main(argv=None) -> int:
 
 
 def _read_json(path):
+    try:
+        return strict_loads(_read_text(path))
+    except ValueError as e:
+        raise SystemExit(f"{path}: {e}") from e
+
+
+def _read_text(path):
     with open(path, encoding="utf-8") as f:
-        return json.load(f)
+        return f.read()
 
 
 def _crypto(args) -> int:
@@ -90,7 +98,7 @@ def _crypto(args) -> int:
     keys = [load_key(_read_json(k)) for k in args.key]
     v = Verifier(keys, Policy.from_dict(_read_json(args.policy)), state_path=args.state)
     try:
-        plan = v.verify(_read_json(args.envelope))
+        plan = v.verify(_read_text(args.envelope))
     except PlanRejected as e:
         print(f"REJECTED {e.reason}: {e.detail}")
         return 2

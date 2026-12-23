@@ -1,6 +1,26 @@
 Changelog
 =========
 
+0.2.1 (2026-12-23)
+------------------
+
+Security fixes for Signed Plans.
+
+* NaN and infinity are rejected in plan arguments, policy limits, envelope
+  fields and all parsed JSON. In 0.2.0 a validly signed plan could use NaN to
+  pass ``min`` and ``max`` limits, and a NaN sequence number wiped the replay
+  counter, so recorded plans could be run again.
+* ``seq`` must be an integer, and ``issued_at`` and ``expires_at`` must be
+  finite numbers; anything else is rejected as ``malformed``.
+* ``AuditLog`` takes an optional HMAC key. The keyed chain detects edits, even
+  if the attacker rehashes the log.
+* ``SecureAgent`` sends the log's entry count and head hash home with every
+  request. Deletions are detected against the last anchor sent home, using
+  ``MissionControl.check_log`` or ``AuditLog.check``.
+* Corrected the documentation: an attacker with the audit key and the only copy
+  of the log can still rewrite it.
+* ``marsmode attack-demo`` has a non-finite numbers attack.
+
 0.2.0 (2026-12-23)
 ------------------
 
@@ -12,7 +32,8 @@ Changelog
   signed plans, fallbacks included.
 * Tool output is returned to mission control only as fenced, quoted data.
 * Safe mode: an on-board plan that runs when a plan is rejected.
-* ``AuditLog``: hash-chained flight recorder that detects edits and deletions.
+* ``AuditLog``: hash-chained flight recorder. It had no key and no anchors, so it
+  missed rehashed edits and deleted tail entries (fixed in 0.2.1).
 * ``marsmode attack-demo``, ``keygen``, ``sign`` and ``verify`` commands.
 
 0.1.0 (2026-12-23)

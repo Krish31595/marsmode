@@ -115,15 +115,24 @@ Sequence number        Replays of recorded genuine plans (survives reboots)
 Expiry                 Plans held back and delivered late
 Local policy           Tools, and argument limits, the owner never allowed,
                        even in a validly signed plan from a leaked key
+Finite numbers         NaN and infinity, which would slip past every limit
 Data fence             Tool output (sensor text, web pages) becoming a
                        command: it only goes home as quoted data
 =====================  =====================================================
 
 When a plan is rejected, nothing from it runs. With a ``safe_plan`` the
 agent instead runs a pre-approved plan stored on board (stop, hold
-position, beacon), the way spacecraft enter safe mode. Every decision is
-written to a hash-chained flight recorder (``AuditLog``), so editing the
-log to hide an attack breaks the chain.
+position, beacon), the way spacecraft enter safe mode.
+
+Every decision is written to a hash-chained flight recorder (``AuditLog``):
+
+* With an audit key, the chain detects edits. Without one, anyone who can
+  write the log can edit it and rehash it.
+* Deletions are detected against the last anchor sent home. The anchor is the
+  log's entry count and head hash, and it goes out with every request.
+  Entries written after the last anchor can still be deleted unnoticed.
+* An attacker with the audit key and the only copy of the log can still
+  rewrite it.
 
 See every attack fail::
 
@@ -131,23 +140,24 @@ See every attack fail::
 
 ::
 
-   Genuine plan      RAN
-   Tampered          BLOCKED (bad_signature)
-   Replay            BLOCKED (replayed)
-   Delayed           BLOCKED (expired)
-   Forged            BLOCKED (bad_signature)
-   Unsigned          BLOCKED (unsigned)
-   Prompt injection  IGNORED (sent home as quoted data)
-   Leaked key        BLOCKED by local rules + SAFE MODE (arg_over_limit)
-   Log tampering     DETECTED (chain breaks at entry 0)
+   Genuine plan        RAN
+   Tampered            BLOCKED (bad_signature)
+   Replay              BLOCKED (replayed)
+   Delayed             BLOCKED (expired)
+   Forged              BLOCKED (bad_signature)
+   Unsigned            BLOCKED (unsigned)
+   Prompt injection    IGNORED (sent home as quoted data)
+   Leaked key          BLOCKED by local rules + SAFE MODE (arg_over_limit)
+   Non-finite numbers  BLOCKED (malformed)
+   Log tampering       DETECTED (chain breaks at entry 0)
 
-   8/8 attacks stopped. Dangerous commands executed: 0.
+   9/9 attacks stopped. Dangerous commands executed: 0.
 
 Use it in code:
 
 .. code-block:: python
 
-   from marsmode import HMACKey, MissionControl, Policy, SecureAgent, Verifier
+   from marsmode import AuditLog, HMACKey, MissionControl, Policy, SecureAgent, Verifier
 
    key = HMACKey.generate("earth-1")          # or Ed25519Key (pip install "marsmode[ed25519]")
    policy = Policy.from_dict({
@@ -155,14 +165,19 @@ Use it in code:
                  "photo": {"args": []}, "hold": {"args": []}},
    })
 
+   audit_key = HMACKey.generate("audit-1")     # keep a copy at mission control
+   audit = AuditLog("flight.jsonl", key=audit_key)
+
    earth = MissionControl(model, key)          # signs every plan it sends
    rover = SecureAgent(
        link=earth,                              # in real life: the radio link
        tools=tools,
-       verifier=Verifier([key], policy, state_path="seq.json"),
+       verifier=Verifier([key], policy, state_path="seq.json", audit=audit),
        safe_plan={"steps": [{"tool": "hold"}], "answer": "SAFE MODE"},
    )
    answer, trace = rover.run("Take a photo 20 m north")
+
+   intact, where = earth.check_log(audit.entries, audit_key)  # chain + anchors
 
 From the command line::
 

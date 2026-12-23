@@ -1,6 +1,6 @@
 """Mars Mode: AI agents that keep working when the model is minutes away."""
 
-__version__ = "0.2.0"
+__version__ = "0.2.1"
 
 from .agent import DelayedModel, PlanAheadAgent, PlanError, parse_plan  # noqa: E402
 from .links import DeepSpaceLink, GroundLink, OrbitalLink, fmt_duration, profiles  # noqa: E402
