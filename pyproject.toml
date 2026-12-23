@@ -5,13 +5,13 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "marsmode"
 dynamic = ["version"]
-description = "AI agents that keep working when the model is minutes away: latency simulator and plan-ahead agent for orbital data centers, the Moon and Mars."
+description = "AI agents that keep working when the model is minutes away: latency simulator, plan-ahead agent and signed plans for orbital data centers, the Moon and Mars."
 readme = "README.rst"
 license = { text = "MIT" }
 authors = [{ name = "Krish31595" }]
 requires-python = ">=3.10"
 dependencies = []
-keywords = ["ai-agents", "llm", "latency", "space", "mars", "starlink", "orbital-data-center", "edge-ai", "delay-tolerant-networking", "simulation", "spacex", "grok"]
+keywords = ["ai-agents", "llm", "latency", "space", "mars", "starlink", "orbital-data-center", "edge-ai", "delay-tolerant-networking", "simulation", "zero-trust", "security", "replay-protection", "prompt-injection", "spacex", "grok"]
 classifiers = [
   "Development Status :: 3 - Alpha",
   "License :: OSI Approved :: MIT License",
@@ -21,7 +21,8 @@ classifiers = [
 ]
 
 [project.optional-dependencies]
-test = ["pytest", "docutils"]
+ed25519 = ["cryptography>=42"]
+test = ["pytest", "docutils", "cryptography>=42"]
 
 [project.scripts]
 marsmode = "marsmode.cli:main"

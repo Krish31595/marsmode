@@ -16,7 +16,7 @@ is fine when the model is 40 ms away. It falls apart when the model is in
 orbit with a flaky link, on the Moon (2.6 s), or on the other side of a
 Mars link (6 to 45 minutes per round trip).
 
-**Mars Mode** is two things:
+**Mars Mode** is three things:
 
 1. **A latency simulator** for agents talking to models on Earth, in orbital
    data centers, in GEO, on the Moon and on Mars, built from speed-of-light
@@ -24,6 +24,8 @@ Mars link (6 to 45 minutes per round trip).
 2. **A plan-ahead agent** (``PlanAheadAgent``) that asks the model once for
    the whole plan with fallbacks for each step, runs the steps locally, and
    only calls home when every fallback has failed.
+3. **Signed Plans** (``SecureAgent``): zero-trust delivery, so a hijacked or
+   spoofed link cannot command the agent.
 
 Results
 -------
@@ -94,6 +96,89 @@ The model is asked for JSON like this, with fallbacks for likely failures:
 To feel the delay locally, wrap your model:
 ``DelayedModel(model, rtt_s=2.6)`` makes every call pay a Moon round trip.
 
+Signed Plans: zero trust for autonomous agents
+----------------------------------------------
+
+An agent that runs a plan on its own for hours, 22 light-minutes from
+anyone who could stop it, has to assume the link can be hijacked. Satellite
+networks have been: in 2022 attackers reached Viasat's KA-SAT management
+network through a misconfigured VPN and pushed a wiper to modems across
+Europe. Over a slow link, the agent's plan is that channel.
+
+Before running a single step, ``SecureAgent`` checks:
+
+=====================  =====================================================
+Check                  Stops
+=====================  =====================================================
+Signature              Plans altered in transit, or signed by anyone else
+Sequence number        Replays of recorded genuine plans (survives reboots)
+Expiry                 Plans held back and delivered late
+Local policy           Tools, and argument limits, the owner never allowed,
+                       even in a validly signed plan from a leaked key
+Data fence             Tool output (sensor text, web pages) becoming a
+                       command: it only goes home as quoted data
+=====================  =====================================================
+
+When a plan is rejected, nothing from it runs. With a ``safe_plan`` the
+agent instead runs a pre-approved plan stored on board (stop, hold
+position, beacon), the way spacecraft enter safe mode. Every decision is
+written to a hash-chained flight recorder (``AuditLog``), so editing the
+log to hide an attack breaks the chain.
+
+See every attack fail::
+
+   marsmode attack-demo
+
+::
+
+   Genuine plan      RAN
+   Tampered          BLOCKED (bad_signature)
+   Replay            BLOCKED (replayed)
+   Delayed           BLOCKED (expired)
+   Forged            BLOCKED (bad_signature)
+   Unsigned          BLOCKED (unsigned)
+   Prompt injection  IGNORED (sent home as quoted data)
+   Leaked key        BLOCKED by local rules + SAFE MODE (arg_over_limit)
+   Log tampering     DETECTED (chain breaks at entry 0)
+
+   8/8 attacks stopped. Dangerous commands executed: 0.
+
+Use it in code:
+
+.. code-block:: python
+
+   from marsmode import HMACKey, MissionControl, Policy, SecureAgent, Verifier
+
+   key = HMACKey.generate("earth-1")          # or Ed25519Key (pip install "marsmode[ed25519]")
+   policy = Policy.from_dict({
+       "tools": {"drive": {"max": {"meters": 50}, "min": {"meters": 0}, "args": ["meters"]},
+                 "photo": {"args": []}, "hold": {"args": []}},
+   })
+
+   earth = MissionControl(model, key)          # signs every plan it sends
+   rover = SecureAgent(
+       link=earth,                              # in real life: the radio link
+       tools=tools,
+       verifier=Verifier([key], policy, state_path="seq.json"),
+       safe_plan={"steps": [{"tool": "hold"}], "answer": "SAFE MODE"},
+   )
+   answer, trace = rover.run("Take a photo 20 m north")
+
+From the command line::
+
+   marsmode keygen --id earth-1 > earth.key            # HMAC-SHA256
+   marsmode keygen --id earth-1 --alg ed25519 --public-out rover.pub > earth.key
+   marsmode sign plan.json --key earth.key --seq 7 --ttl 3600 > plan.signed.json
+   marsmode verify plan.signed.json --key rover.pub --policy policy.json --state seq.json
+
+With Ed25519 the rover holds only the public key, so capturing the rover
+does not let anyone sign plans.
+
+What Signed Plans does not do: it does not encrypt plans (add TLS or a
+link-layer cipher for confidentiality), and it cannot stop a stolen key
+from sending plans that stay inside your policy. Keep policies tight and
+rotate keys with ``Verifier.revoke``.
+
 The latency model
 -----------------
 
@@ -133,6 +218,7 @@ Roadmap
 
 * Solar conjunction blackouts and Deep Space Network contact windows.
 * Store-and-forward queue so agents keep working through outages.
+* Key rotation messages signed by the outgoing key.
 * Adapters for OpenAI, Anthropic and xAI SDKs.
 * Real orbital ephemeris (TLE) for time-varying LEO paths.
 

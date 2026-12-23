@@ -15,6 +15,7 @@ jobs:
       - run: pip install -e ".[test]"
       - run: pytest -q
       - run: marsmode bench --runs 20
+      - run: marsmode attack-demo
       - name: Validate reStructuredText
         run: python -c "import docutils.core;[docutils.core.publish_doctree(open(f).read(),settings_overrides={'halt_level':2}) for f in ('README.rst','CHANGELOG.rst')]"
       - name: No Markdown files
