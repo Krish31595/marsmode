@@ -1,6 +1,20 @@
 Changelog
 =========
 
+0.2.2 (2026-12-23)
+------------------
+
+* Malformed messages can no longer crash the agent. In 0.2.1 and earlier, a
+  message with a list as its ``key_id``, invalid Unicode or very deep nesting
+  raised a raw Python error, with no key needed, and skipped safe mode.
+* ``Verifier`` checks the type of every envelope field before use, and caps
+  message size (``max_bytes``, 256 KiB) and nesting (``max_depth``, 32).
+* Any unexpected error during verification is now a ``malformed`` rejection.
+* A failed audit log write no longer stops a rejection or safe mode.
+* ``marsmode attack-demo`` has a garbage message attack.
+* Documented that requests sent home, including audit anchors, are not yet
+  signed.
+
 0.2.1 (2026-12-23)
 ------------------
 

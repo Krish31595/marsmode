@@ -116,6 +116,8 @@ Expiry                 Plans held back and delivered late
 Local policy           Tools, and argument limits, the owner never allowed,
                        even in a validly signed plan from a leaked key
 Finite numbers         NaN and infinity, which would slip past every limit
+Shape and size         Garbage, oversized or deeply nested messages meant to
+                       crash the agent
 Data fence             Tool output (sensor text, web pages) becoming a
                        command: it only goes home as quoted data
 =====================  =====================================================
@@ -149,9 +151,10 @@ See every attack fail::
    Prompt injection    IGNORED (sent home as quoted data)
    Leaked key          BLOCKED by local rules + SAFE MODE (arg_over_limit)
    Non-finite numbers  BLOCKED (malformed)
+   Garbage message     BLOCKED + SAFE MODE (malformed)
    Log tampering       DETECTED (chain breaks at entry 0)
 
-   9/9 attacks stopped. Dangerous commands executed: 0.
+   10/10 attacks stopped. Dangerous commands executed: 0.
 
 Use it in code:
 
@@ -189,10 +192,15 @@ From the command line::
 With Ed25519 the rover holds only the public key, so capturing the rover
 does not let anyone sign plans.
 
-What Signed Plans does not do: it does not encrypt plans (add TLS or a
-link-layer cipher for confidentiality), and it cannot stop a stolen key
-from sending plans that stay inside your policy. Keep policies tight and
-rotate keys with ``Verifier.revoke``.
+What Signed Plans does not do:
+
+* It does not encrypt plans. Add TLS or a link-layer cipher for
+  confidentiality.
+* It cannot stop a stolen key from sending plans that stay inside your
+  policy. Keep policies tight and rotate keys with ``Verifier.revoke``.
+* It does not yet sign requests sent home, including audit anchors, so
+  someone controlling the link can alter them. Signing them is planned for
+  0.3.
 
 The latency model
 -----------------
@@ -233,6 +241,7 @@ Roadmap
 
 * Solar conjunction blackouts and Deep Space Network contact windows.
 * Store-and-forward queue so agents keep working through outages.
+* Signed requests home, including audit anchors (planned for 0.3).
 * Key rotation messages signed by the outgoing key.
 * Adapters for OpenAI, Anthropic and xAI SDKs.
 * Real orbital ephemeris (TLE) for time-varying LEO paths.

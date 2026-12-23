@@ -18,6 +18,9 @@ envelope, and the agent checks five things before it runs a single step:
    only as quoted data. The agent never parses it as a plan, so text like
    "ignore previous instructions" in a sensor reading or web page is inert.
 
+Malformed, oversized or deeply nested messages are rejected like any other bad
+plan, so garbage on the link cannot crash the agent.
+
 When a plan is rejected, the agent can fall back to **safe mode**: a
 pre-approved plan stored on board that never travels over the link (for
 example: stop, hold position, beacon). Keys can be revoked with
@@ -241,20 +244,69 @@ class Policy:
                 self.check_call(call["tool"], call.get("args", {}))
 
 
+# ---------------------------------------------------------- input limits
+
+def _check_text_depth(text: str, limit: int) -> None:
+    """Reject deep nesting before the JSON parser sees it. Brackets in strings don't count."""
+    depth, in_string, escaped = 0, False, False
+    for ch in text:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif ch == "\\":
+                escaped = True
+            elif ch == '"':
+                in_string = False
+        elif ch == '"':
+            in_string = True
+        elif ch in "[{":
+            depth += 1
+            if depth > limit:
+                raise PlanRejected("malformed", f"nested deeper than {limit}")
+        elif ch in "]}":
+            depth -= 1
+
+
+def _check_object_depth(obj: Any, limit: int, max_items: int) -> None:
+    """The same limit for an already parsed envelope, without recursion."""
+    stack, seen = [(obj, 1)], 0
+    while stack:
+        value, depth = stack.pop()
+        seen += 1
+        if seen > max_items:
+            raise PlanRejected("malformed", f"more than {max_items} values")
+        if isinstance(value, (dict, list, tuple)):
+            if depth > limit:
+                raise PlanRejected("malformed", f"nested deeper than {limit}")
+            stack.extend((v, depth + 1) for v in (value.values() if isinstance(value, dict) else value))
+
+
+def _check_calls(plan: dict) -> None:
+    """Every step and fallback needs a string tool and an object of args."""
+    for step in plan["steps"]:
+        if not isinstance(step["fallbacks"], list):
+            raise PlanRejected("malformed", "fallbacks must be a list")
+        for call in [step, *step["fallbacks"]]:
+            if not isinstance(call, dict) or not isinstance(call.get("tool"), str) \
+                    or not isinstance(call.get("args", {}), dict):
+                raise PlanRejected("malformed", "each step needs a string tool and an args object")
+
+
 # -------------------------------------------------------------- verifier
 
 class Verifier:
     """Checks envelopes and remembers the last sequence number it accepted.
 
-    Pass ``state_path`` so replay protection survives a reboot.
+    Pass ``state_path`` so replay protection survives a reboot. Messages over
+    ``max_bytes``, or nested deeper than ``max_depth``, are rejected unread.
     """
 
     def __init__(self, keys, policy: Policy, state_path: str | None = None,
                  max_clock_skew_s: float = 300.0, clock: Callable[[], float] = time.time,
-                 audit: "AuditLog | None" = None):
+                 audit: "AuditLog | None" = None, max_bytes: int = 256 * 1024, max_depth: int = 32):
         self.keys = {k.key_id: k for k in keys}
         self.policy, self.state_path, self.skew, self.clock = policy, state_path, max_clock_skew_s, clock
-        self.audit = audit
+        self.audit, self.max_bytes, self.max_depth = audit, max_bytes, max_depth
         self.last_seq, self.revoked = self._load()
 
     def _load(self) -> tuple[int, set]:
@@ -279,48 +331,81 @@ class Verifier:
         self._save()
 
     def verify(self, envelope: Any) -> dict:
-        """Return the plan if every check passes, else raise PlanRejected."""
+        """Return the plan if every check passes, else raise PlanRejected.
+
+        No other exception gets out: whatever arrives over the link, the agent
+        has one failure to handle, and it can always reach safe mode.
+        """
         try:
             plan, body = self._verify(envelope)
-        except PlanRejected as e:
             if self.audit:
-                self.audit.record("rejected", reason=e.reason, detail=e.detail, key_id=getattr(e, "key_id", None))
-            raise
+                self.audit.record("accepted", seq=body["seq"], key_id=body["key_id"],
+                                  plan_sha256=hashlib.sha256(canonical(body["plan"])).hexdigest())
+            return plan
+        except PlanRejected as e:
+            rejection = e
+        except Exception as e:  # final guard: an unforeseen failure is still a rejection
+            rejection = PlanRejected("malformed", f"unexpected {type(e).__name__}")
+            rejection.__cause__ = e
         if self.audit:
-            self.audit.record("accepted", seq=body["seq"], key_id=body["key_id"],
-                              plan_sha256=hashlib.sha256(canonical(body["plan"])).hexdigest())
-        return plan
-
-    def _verify(self, envelope: Any) -> tuple[dict, dict]:
-        if isinstance(envelope, (str, bytes)):
+            # The detail can quote the sender, so keep it short and plain ASCII.
+            detail = rejection.detail[:200].encode("ascii", "backslashreplace").decode()
             try:
-                envelope = strict_loads(envelope)
+                self.audit.record("rejected", reason=rejection.reason, detail=detail,
+                                  key_id=getattr(rejection, "key_id", None))
+            except Exception:  # a full disk must not stop the rejection
+                pass
+        raise rejection
+
+    def _parse(self, envelope: Any) -> dict:
+        """Check size, nesting and field types. Trusts nothing about the input."""
+        if isinstance(envelope, (str, bytes, bytearray)):
+            if len(envelope) > self.max_bytes:
+                raise PlanRejected("malformed", f"message larger than {self.max_bytes} bytes")
+            try:
+                text = envelope if isinstance(envelope, str) else envelope.decode("utf-8")
+                _check_text_depth(text, self.max_depth)
+                envelope = strict_loads(text)
             except ValueError as e:
                 raise PlanRejected("malformed", str(e)) from e
-        if not isinstance(envelope, dict) or "sig" not in envelope:
+        if not isinstance(envelope, dict):
+            raise PlanRejected("malformed", f"envelope is a {type(envelope).__name__}, not an object")
+        _check_object_depth(envelope, self.max_depth, self.max_bytes)
+        if "sig" not in envelope:
             raise PlanRejected("unsigned", "no signature on plan")
+        for name, kind in (("sig", str), ("key_id", str), ("alg", str), ("plan", dict), ("v", int), ("seq", int)):
+            value = envelope.get(name)
+            if not isinstance(value, kind) or isinstance(value, bool):
+                raise PlanRejected("malformed", f"{name} must be {kind.__name__}, got {type(value).__name__}")
+        for name in ("issued_at", "expires_at"):
+            if not _is_finite_number(envelope.get(name)):
+                raise PlanRejected("malformed", f"{name} must be a finite number")
+        if envelope["v"] != ENVELOPE_VERSION:
+            raise PlanRejected("malformed", "unsupported envelope version")
+        return envelope
+
+    def _verify(self, envelope: Any) -> tuple[dict, dict]:
+        envelope = self._parse(envelope)
         body = {k: v for k, v in envelope.items() if k != "sig"}
-        if body.get("v") != ENVELOPE_VERSION:
-            raise PlanRejected("malformed", f"envelope version {body.get('v')!r}")
-        if body.get("key_id") in self.revoked:
-            raise PlanRejected("key_revoked", str(body.get("key_id")))
-        key = self.keys.get(body.get("key_id"))
+        try:
+            signed = canonical(body)
+        except (ValueError, TypeError) as e:  # invalid Unicode, or not JSON data
+            raise PlanRejected("malformed", f"not valid JSON data: {type(e).__name__}") from e
+        if len(signed) > self.max_bytes:
+            raise PlanRejected("malformed", f"message larger than {self.max_bytes} bytes")
+        if body["key_id"] in self.revoked:
+            raise PlanRejected("key_revoked", body["key_id"])
+        key = self.keys.get(body["key_id"])
         if key is None:
-            raise PlanRejected("unknown_key", str(body.get("key_id")))
-        if body.get("alg") != key.alg:
-            raise PlanRejected("alg_mismatch", f"{body.get('alg')} != {key.alg}")
+            raise PlanRejected("unknown_key", body["key_id"])
+        if body["alg"] != key.alg:
+            raise PlanRejected("alg_mismatch", f"{body['alg']} != {key.alg}")
         try:
             sig = _unb64(envelope["sig"])
         except (ValueError, TypeError) as e:
             raise PlanRejected("bad_signature", "undecodable") from e
-        if not key.verify(canonical(body), sig):
+        if not key.verify(signed, sig):
             raise PlanRejected("bad_signature", "plan was altered or signed by someone else")
-        seq = body.get("seq")
-        if isinstance(seq, bool) or not isinstance(seq, int):
-            raise PlanRejected("malformed", f"seq must be an integer, got {seq!r}")
-        for name in ("issued_at", "expires_at"):
-            if not _is_finite_number(body.get(name)):
-                raise PlanRejected("malformed", f"{name} must be a finite number")
         now = self.clock()
         if body["issued_at"] > now + self.skew:
             raise PlanRejected("from_future", f"issued {body['issued_at'] - now:.0f}s ahead")
@@ -332,6 +417,7 @@ class Verifier:
             plan = parse_plan(json.dumps(body["plan"]))
         except ValueError as e:
             raise PlanRejected("malformed", str(e)) from e
+        _check_calls(plan)
         try:
             self.policy.check_plan(plan)
         except PlanRejected as e:
@@ -392,10 +478,10 @@ class AuditLog:
         body = {"t": self.clock(), "event": event, **{k: v for k, v in fields.items() if v is not None},
                 "prev": self.head}
         entry = {**body, "hash": self._hash(body, self.key)}
-        self.entries.append(entry)
         if self.path:
             with open(self.path, "a", encoding="utf-8") as f:
                 f.write(json.dumps(entry, sort_keys=True) + "\n")
+        self.entries.append(entry)
         return entry
 
     @classmethod
@@ -498,7 +584,10 @@ class SecureAgent:
     def _safe_mode(self, reason: str, trace: SecureTrace):
         trace.safe_mode = reason
         if self.verifier.audit:
-            self.verifier.audit.record("safe_mode", reason=reason)
+            try:
+                self.verifier.audit.record("safe_mode", reason=reason)
+            except Exception:  # a full disk must not stop safe mode
+                pass
         for call in self.safe_plan["steps"]:
             fn = self.tools.get(call["tool"])
             ok = fn is not None

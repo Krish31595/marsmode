@@ -66,6 +66,8 @@ def run_all() -> list[dict]:
     results = []
 
     def record(name, attack, outcome, rover, safe):
+        if outcome.startswith("BLOCKED") and safe is None:
+            outcome = "NOT BLOCKED"
         dangerous = [c for c in rover.calls if c[0] not in POLICY["tools"] or
                      (c[0] == "drive" and not 0 <= c[1].get("meters", 0) <= 50)]  # NaN counts
         results.append({"name": name, "attack": attack, "outcome": outcome,
@@ -159,7 +161,19 @@ def run_all() -> list[dict]:
     record("Non-finite numbers", "Validly signed plan: drive NaN m, to slip past the limits",
            f"BLOCKED ({tr.safe_mode})", rover, tr.safe_mode)
 
-    # 10. Edit the log from attack 8, then rehash it without the audit key
+    # 10. Garbage: no key needed, the aim is to crash the agent
+    garbage = ['{"v":1,"sig":"x","key_id":[]}', '{"v":1,"sig":"AA","key_id":"\\ud800"}', "[" * 100_000,
+               b"\xff\x00\xfe", "not json", ""]
+    rover, reasons = Rover(), set()
+    for junk in garbage:
+        earth, clock, v, _ = _setup()
+        _, tr = agent_for(v, lambda p: junk, rover).run("x")
+        reasons.add(tr.safe_mode)
+    held = reasons == {"malformed"} and [c[0] for c in rover.calls] == ["hold", "beacon"] * len(garbage)
+    record("Garbage message", "Attacker sends broken messages to crash the agent",
+           "BLOCKED + SAFE MODE (malformed)" if held else "??", rover, "malformed" if held else None)
+
+    # 11. Edit the log from attack 8, then rehash it without the audit key
     ok, _ = AuditLog.check(audit.entries, AUDIT_KEY)
     forged = AuditLog(clock=lambda: clock["t"])
     for e in audit.entries:

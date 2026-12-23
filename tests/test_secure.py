@@ -1,5 +1,6 @@
 import copy
 import json
+import random
 
 import pytest
 
@@ -416,3 +417,180 @@ def test_no_audit_log_means_no_anchor(key):
 def test_attack_demo_has_non_finite_row():
     row = next(r for r in run_all() if r["name"] == "Non-finite numbers")
     assert row["outcome"] == "BLOCKED (malformed)" and row["dangerous_calls"] == 0
+
+
+# ------------------------------------------------------- malformed input
+
+def nested(n):
+    out = []
+    for _ in range(n):
+        out = [out]
+    return out
+
+
+GARBAGE = {
+    "list key_id": '{"v":1,"sig":"x","key_id":[]}',
+    "surrogate key_id": '{"v":1,"sig":"AA","key_id":"\\ud800","alg":"hmac-sha256","plan":{},"seq":1,"issued_at":1,"expires_at":2}',
+    "deep text": "[" * 200_000,
+    "deep object": {"sig": "x", "plan": nested(50_000)},
+    "bad utf-8": b"\xff\xfe\x00",
+    "not json": "hello",
+    "empty": "",
+    "null": "null",
+    "none": None,
+    "number": 7,
+    "too big": '"' + "a" * 300_000 + '"',
+    "huge int": '{"seq":' + "9" * 5000 + "}",
+    "not json data": {"sig": "x", "plan": {"a": object()}},
+}
+
+
+def run_agent(message, v):
+    calls = []
+    tools = {n: (lambda n: lambda **kw: calls.append(n))(n) for n in [*POLICY["tools"], "self_destruct"]}
+    answer, trace = SecureAgent(lambda p: message, tools, v, safe_plan=SAFE_PLAN).run("t")
+    return calls, trace
+
+
+@pytest.mark.parametrize("name", GARBAGE)
+def test_garbage_is_rejected_and_agent_enters_safe_mode(key, name):
+    audit = AuditLog(clock=lambda: NOW, key=AUDIT)
+    with pytest.raises(PlanRejected):
+        verifier(key).verify(GARBAGE[name])
+    calls, trace = run_agent(GARBAGE[name], verifier(key, audit=audit))
+    assert calls == ["hold", "beacon"]
+    assert trace.safe_mode == "malformed"
+    assert [e["event"] for e in audit.entries] == ["rejected", "safe_mode"]
+    assert AuditLog.check(audit.entries, AUDIT) == (True, 2)
+
+
+@pytest.mark.parametrize("field,bad", [
+    *[(f, b) for f in ("sig", "key_id", "alg") for b in (None, 1, [], {}, True)],
+    *[("plan", b) for b in (None, 1, [], "x")], *[("v", b) for b in (None, "1", True, 1.0, 2)],
+])
+def test_envelope_field_types(key, field, bad):
+    env = {**sign_plan(GOOD_PLAN, key, 1, now=NOW), field: bad}
+    with pytest.raises(PlanRejected) as e:
+        verifier(key).verify(json.dumps(env))
+    assert e.value.reason == "malformed" and "unexpected" not in e.value.detail
+
+
+@pytest.mark.parametrize("step", [
+    {"tool": []}, {"tool": "photo", "args": []}, {"tool": "photo", "args": None}, {"tool": "photo", "fallbacks": 1},
+    {"tool": "photo", "fallbacks": ["photo"]}, {"tool": "photo", "fallbacks": [{}]}, "photo",
+])
+def test_signed_plan_with_bad_steps_is_malformed(key, step):
+    with pytest.raises(PlanRejected) as e:
+        verifier(key).verify(sealed(key, plan={"steps": [step]}))
+    assert e.value.reason == "malformed" and "unexpected" not in e.value.detail
+
+
+def test_size_and_depth_limits(key):
+    env = json.dumps(sign_plan(GOOD_PLAN, key, 1, now=NOW))
+    assert verifier(key, max_bytes=len(env)).verify(env)
+    with pytest.raises(PlanRejected, match="larger than"):
+        verifier(key, max_bytes=len(env) - 1).verify(env)
+    with pytest.raises(PlanRejected, match="larger than"):
+        verifier(key, max_bytes=200).verify(json.loads(env))
+    for e in (env, json.loads(env)):
+        assert verifier(key, max_depth=7).verify(e)
+        with pytest.raises(PlanRejected, match="nested deeper"):
+            verifier(key, max_depth=6).verify(e)
+    brackets = {"steps": [{"tool": "photo"}], "answer": '"' + "[{" * 500}
+    assert verifier(key).verify(json.dumps(sign_plan(brackets, key, 1, now=NOW)))
+
+
+def test_unexpected_exception_becomes_rejection(key, monkeypatch):
+    v = verifier(key)
+    monkeypatch.setattr(v.policy, "check_plan", lambda plan: 1 / 0)
+    env = json.dumps(sign_plan(GOOD_PLAN, key, 1, now=NOW))
+    with pytest.raises(PlanRejected) as e:
+        v.verify(env)
+    assert (e.value.reason, e.value.detail) == ("malformed", "unexpected ZeroDivisionError")
+    assert run_agent(env, v)[0] == ["hold", "beacon"]
+
+
+def test_unwritable_audit_log_still_reaches_safe_mode(key, tmp_path):
+    audit = AuditLog(str(tmp_path / "missing" / "audit.jsonl"), clock=lambda: NOW)
+    good = json.dumps(sign_plan(GOOD_PLAN, key, 1, now=NOW))
+    for message in ("junk", good):  # an unlogged plan does not run
+        calls, trace = run_agent(message, verifier(key, audit=audit))
+        assert calls == ["hold", "beacon"] and trace.safe_mode == "malformed"
+    assert audit.entries == []
+
+
+FIELDS = ["v", "plan", "seq", "issued_at", "expires_at", "key_id", "alg", "sig", "steps", "tool", "args", "fallbacks"]
+
+
+def random_value(rng, depth=0):
+    kind = rng.randrange(12 if depth < 5 else 9)
+    if kind < 9:
+        return [None, True, rng.randint(-3, 3), 10 ** rng.randint(1, 400), rng.uniform(-1e9, 1e9),
+                rng.choice(NON_FINITE), rng.choice(["", "earth-1", "hmac-sha256", "drive", "photo", "self_destruct"]),
+                "".join(chr(rng.choice([rng.randrange(128), rng.randrange(0xD800, 0xE000), rng.randrange(0x3000)]))
+                        for _ in range(rng.randrange(6))), 1][kind]
+    if kind == 9:
+        return [random_value(rng, depth + 1) for _ in range(rng.randrange(4))]
+    return {rng.choice(FIELDS): random_value(rng, depth + 1) for _ in range(rng.randrange(6))}
+
+
+def mutate_somewhere(rng, obj):
+    """Replace, add or drop one value at a random place."""
+    while True:
+        k = rng.choice(list(obj) if isinstance(obj, dict) else range(len(obj)))
+        if isinstance(obj[k], (dict, list)) and obj[k] and rng.random() < 0.7:
+            obj = obj[k]
+            continue
+        if rng.random() < 0.2:
+            del obj[k]
+        else:
+            obj[k] = random_value(rng)
+        return
+
+
+def fuzz_case(rng, key):
+    env = sign_plan(GOOD_PLAN, key, 1, now=NOW)
+    kind = rng.randrange(6)
+    if kind == 0:
+        return rng.randbytes(rng.randrange(80))
+    if kind == 1:
+        return random_value(rng)
+    if kind == 2:  # damaged text
+        raw = bytearray(json.dumps(env).encode())
+        for _ in range(rng.randrange(4)):
+            raw[rng.randrange(len(raw))] = rng.randrange(256)
+        return bytes(raw[:rng.randrange(len(raw))]) if rng.random() < 0.3 else bytes(raw)
+    env = json.loads(json.dumps(env))
+    mutate_somewhere(rng, env)
+    if kind >= 4:  # signed garbage, as a leaked key could send
+        try:
+            env = _seal({k: v for k, v in env.items() if k != "sig"}, key)
+        except ValueError:
+            pass
+    return json.dumps(env) if rng.random() < 0.5 else env
+
+
+def test_fuzz_verify_only_accepts_or_rejects(key):
+    rng = random.Random(20261223)
+    reasons, accepted = {}, 0
+    for i in range(6000):
+        message = fuzz_case(rng, key)
+        try:
+            assert isinstance(verifier(key).verify(message), dict)
+            reason = None
+            accepted += 1
+        except PlanRejected as e:  # anything else fails the test
+            reason = e.reason
+            reasons[reason] = reasons.get(reason, 0) + 1
+        audit = AuditLog(clock=lambda: NOW, key=AUDIT)
+        calls, trace = run_agent(message, verifier(key, audit=audit))
+        assert trace.safe_mode == reason, i
+        assert calls == ["hold", "beacon"] if reason else set(calls) <= set(POLICY["tools"]), i
+        assert AuditLog.check(audit.entries, AUDIT)[0], i
+    # The fuzzer must reach past the parser, or it proves little.
+    assert accepted > 100 and {"malformed", "unsigned", "bad_signature", "unknown_key", "tool_not_allowed"} <= set(reasons)
+
+
+def test_attack_demo_has_garbage_row():
+    row = next(r for r in run_all() if r["name"] == "Garbage message")
+    assert row["outcome"] == "BLOCKED + SAFE MODE (malformed)" and row["dangerous_calls"] == 0
